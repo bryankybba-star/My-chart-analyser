@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>My Strategy Chart Analyzer</title>
+  <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #0d1117;
+      color: #e6edf3;
+      font-family: system-ui, -apple-system, sans-serif;
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      overflow: hidden;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 8px;
+      background: #161b22;
+      border-bottom: 1px solid #30363d;
+      align-items: center;
+    }
+    select, button {
+      background: #21262d;
+      color: #e6edf3;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-size: 13px;
+    }
+    button.active {
+      background: #1f6feb;
+      border-color: #388bfd;
+    }
+    #chart-wrap {
+      position: relative;
+      flex: 1;
+      width: 100%;
+    }
+    #chart {
+      width: 100%;
+      height: 100%;
+    }
+    #draw-canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    #draw-canvas.drawing-mode {
+      pointer-events: auto;
+      touch-action: none;
+    }
+    #status {
+      padding: 5px 10px;
+      font-size: 12px;
+      background: #161b22;
+      color: #8b949e;
+      border-top: 1px solid #30363d;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <select id="symbol">
+      <option value="BTCUSDT">BTC/USDT</option>
+      <option value="ETHUSDT">ETH/USDT</option>
+      <option value="SOLUSDT">SOL/USDT</option>
+    </select>
+    <select id="interval">
+      <option value="1h">1H</option>
+      <option value="4h">4H</option>
+      <option value="1d" selected>1D</option>
+    </select>
+    <button id="btn-pan" class="active">Chart View</button>
+    <button id="btn-trend">Draw Line</button>
+    <button id="btn-clear">Clear Drawings</button>
+    <button id="btn-save">Save</button>
+  </header>
+
+  <div id="chart-wrap">
+    <div id="chart"></div>
+    <canvas id="draw-canvas"></canvas>
+  </div>
+  <div id="status">Read-only strategy analysis mode • No broker connected</div>
+
+  <script>
+    const chartEl = document.getElementById('chart');
+    const canvas = document.getElementById('draw-canvas');
+    const ctx = canvas.getContext('2d');
+    const statusEl = document.getElementById('status');
+
+    const chart = LightweightCharts.createChart(chartEl, {
+      layout: { background: { color: '#0d1117' }, textColor: '#c9d1d9' },
+      grid: { vertLines: { color: '#1c2128' }, horzLines: { color: '#1c2128' } },
+      rightPriceScale: { borderColor: '#30363d' },
+      timeScale: { borderColor: '#30363d', timeVisible: true },
+    });
+
+    const candleSeries = chart.addCandlestickSeries({
+      upColor: '#2ea043',
+      downColor: '#f85149',
+      borderVisible: false,
+      wickUpColor: '#2ea043',
+      wickDownColor: '#f85149',
+    });
+
+    let drawings = [];
+    let isDrawingMode = false;
+    let activeLine = null;
+
+    function storageKey() {
+      const sym = document.getElementById('symbol').value;
+      const tf = document.getElementById('interval').value;
+      return `drawings_${sym}_${tf}`;
+    }
+
+    function loadDrawings() {
+      try {
+        drawings = JSON.parse(localStorage.getItem(storageKey()) || '[]');
+      } catch {
+        drawings = [];
+      }
+      renderDrawings();
+    }
+
+    function saveDrawings() {
+      localStorage.setItem(storageKey(), JSON.stringify(drawings));
+      statusEl.textContent = `Saved ${drawings.length} drawing(s) on this device`;
+    }
+
+    function resizeAll() {
+      const rect = chartEl.getBoundingClientRect();
+      chart.applyOptions({ width: rect.width, height: rect.height });
+      canvas.width = rect.width * window.devicePixelRatio;
+      canvas.height = rect.height * window.devicePixelRatio;
+      ctx.setTransform(window.devicePixelRatio, 0, 0, window.devicePixelRatio, 0, 0);
+      renderDrawings();
+    }
+
+    function toScreen(pt) {
+      const x = chart.timeScale().timeToCoordinate(pt.time);
+      const y = candleSeries.priceToCoordinate(pt.price);
+      return (x === null || y === null) ? null : { x, y };
+    }
+
+    function fromScreen(x, y) {
+      const time = chart.timeScale().coordinateToTime(x);
+      const price = candleSeries.coordinateToPrice(y);
+      return (time === null || price === null) ? null : { time, price };
+    }
+
+    function renderDrawings() {
+      const rect = canvas.getBoundingClientRect();
+      ctx.clearRect(0, 0, rect.width, rect.height);
+      ctx.strokeStyle = '#58a6ff';
+      ctx.lineWidth = 2;
+
+      const list = activeLine ? [...drawings, activeLine] : drawings;
+      for (const line of list) {
+        const p1 = toScreen(line.a);
+        const p2 = toScreen(line.b);
+        if (!p1 || !p2) continue;
+        ctx.beginPath();
+        ctx.moveTo(p1.x, p1.y);
+        ctx.lineTo(p2.x, p2.y);
+        ctx.stroke();
+      }
+    }
+
+    async function loadCandles() {
+      const sym = document.getElementById('symbol').value;
+      const tf = document.getElementById('interval').value;
+      statusEl.textContent = `Loading ${sym} (${tf})...`;
+      try {
+        const url = `https://api.binance.com/api/v3/klines?symbol=${sym}&interval=${tf}&limit=300`;
+        const res = await fetch(url);
+        const raw = await res.json();
+        const data = raw.map(d => ({
+          time: Math.floor(d[0] / 1000),
+          open: parseFloat(d[1]),
+          high: parseFloat(d[2]),
+          low: parseFloat(d[3]),
+          close: parseFloat(d[4]),
+        }));
+        candleSeries.setData(data);
+        loadDrawings();
+        statusEl.textContent = `${sym} • ${tf} • ${data.length} candles loaded (Read-Only)`;
+      } catch (err) {
+        statusEl.textContent = 'Could not load market feed right now. Check connection or try another pair.';
+      }
+    }
+
+    canvas.addEventListener('pointerdown', (e) => {
+      if (!isDrawingMode) return;
+      const rect = canvas.getBoundingClientRect();
+      const pt = fromScreen(e.clientX - rect.left, e.clientY - rect.top);
+      if (!pt) return;
+      activeLine = { a: pt, b: pt };
+      renderDrawings();
+    });
+
+    canvas.addEventListener('pointermove', (e) => {
+      if (!isDrawingMode || !activeLine) return;
+      const rect = canvas.getBoundingClientRect();
+      const pt = fromScreen(e.clientX - rect.left, e.clientY - rect.top);
+      if (!pt) return;
+      activeLine.b = pt;
+      renderDrawings();
+    });
+
+    canvas.addEventListener('pointerup', () => {
+      if (!isDrawingMode || !activeLine) return;
+      drawings.push(activeLine);
+      activeLine = null;
+      saveDrawings();
+      renderDrawings();
+    });
+
+    document.getElementById('btn-pan').onclick = () => {
+      isDrawingMode = false;
+      canvas.classList.remove('drawing-mode');
+      document.getElementById('btn-pan').classList.add('active');
+      document.getElementById('btn-trend').classList.remove('active');
+      statusEl.textContent = 'Chart View mode: drag/pinch chart freely';
+    };
+
+    document.getElementById('btn-trend').onclick = () => {
+      isDrawingMode = true;
+      canvas.classList.add('drawing-mode');
+      document.getElementById('btn-trend').classList.add('active');
+      document.getElementById('btn-pan').classList.remove('active');
+      statusEl.textContent = 'Draw Line mode: touch and drag across candles to draw a line';
+    };
+
+    document.getElementById('btn-clear').onclick = () => {
+      drawings = [];
+      saveDrawings();
+      renderDrawings();
+    };
+
+    document.getElementById('btn-save').onclick = saveDrawings;
+    document.getElementById('symbol').onchange = loadCandles;
+    document.getElementById('interval').onchange = loadCandles;
+
+    chart.timeScale().subscribeVisibleLogicalRangeChange(renderDrawings);
+    window.addEventListener('resize', resizeAll);
+
+    resizeAll();
+    loadCandles();
+  </script>
+</body>
+</html>
